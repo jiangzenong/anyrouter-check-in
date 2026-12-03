@@ -234,10 +234,13 @@ async def login_with_credentials(
 		return None
 
 
-def get_user_info(client, headers, user_info_url: str):
-	"""获取用户信息"""
+def get_user_info(client, headers, user_info_url: str, access_token: str | None = None):
+	"""获取用户信息（上游已改为 Bearer access token 认证；session cookie 仅作后备）"""
 	try:
-		response = client.get(user_info_url, headers=headers, timeout=30)
+		req_headers = headers
+		if access_token:
+			req_headers = {**headers, 'Authorization': f'Bearer {access_token}'}
+		response = client.get(user_info_url, headers=req_headers, timeout=30)
 
 		if response.status_code == 200:
 			data = response.json()
@@ -277,17 +280,28 @@ async def prepare_cookies(account_name: str, provider_config, user_cookies: dict
 	return {**waf_cookies, **user_cookies}
 
 
-def execute_check_in(client, account_name: str, provider_config, headers: dict):
+def execute_check_in(client, account_name: str, provider_config, headers: dict, access_token: str | None = None):
 	"""执行签到请求"""
 	print(f'[NETWORK] {account_name}: Executing check-in')
 
 	checkin_headers = headers.copy()
 	checkin_headers.update({'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'})
+	if access_token:
+		checkin_headers['Authorization'] = f'Bearer {access_token}'
 
 	sign_in_url = f'{provider_config.domain}{provider_config.sign_in_path}'
 	response = client.post(sign_in_url, headers=checkin_headers, timeout=30)
 
 	print(f'[RESPONSE] {account_name}: Response status code {response.status_code}')
+	if response.status_code == 401:
+		print(f'[FAILED] {account_name}: Unauthorized (401) - session/access token 失效')
+		return False
+	if response.status_code == 200 and 'arg1=' in response.text and 'success' not in response.text:
+		print(f'[FAILED] {account_name}: Sign-in blocked by anti-bot challenge page (arg1=...)')
+		return False
+	if response.status_code == 404:
+		print(f'[FAILED] {account_name}: Sign-in endpoint not found (404) - 上游可能已更换路径 {provider_config.sign_in_path}')
+		return False
 
 	if response.status_code == 200:
 		try:
@@ -389,7 +403,8 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 			print(f'[FAILED] {account_name}: Invalid configuration format')
 			return False, None, None
 		all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
-		auth_method = 'session cookies'
+		# 上游 2026-12 起 /api/user/self 只认 Authorization: Bearer <access_token>，带 session cookie 一律 401
+		auth_method = 'access token' if account.access_token else 'session cookies'
 
 	if not all_cookies:
 		return False, None, None
@@ -403,6 +418,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		provider_config,
 		api_user_override=resolved_api_user,
 		use_proxy=provider_config.use_proxy,
+		access_token=None if auth_method == 'email/password' else account.access_token,
 	)
 
 
@@ -414,6 +430,7 @@ def run_check_in_requests(
 	*,
 	api_user_override: str | None = None,
 	use_proxy: bool = False,
+	access_token: str | None = None,
 ) -> tuple[bool, dict | None, dict | None]:
 	"""执行 HTTP 签到请求（同步，避免在 async 上下文中使用阻塞 httpx）。"""
 	try:
@@ -449,18 +466,18 @@ def run_check_in_requests(
 				headers[provider_config.api_user_key] = api_user
 
 			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
-			user_info_before = get_user_info(client, headers, user_info_url)
+			user_info_before = get_user_info(client, headers, user_info_url, access_token)
 			if user_info_before and user_info_before.get('success'):
 				print(user_info_before['display'])
 			elif user_info_before:
 				print(user_info_before.get('error', 'Unknown error'))
 
 			if provider_config.needs_manual_check_in():
-				success = execute_check_in(client, account_name, provider_config, headers)
-				user_info_after = get_user_info(client, headers, user_info_url)
+				success = execute_check_in(client, account_name, provider_config, headers, access_token)
+				user_info_after = get_user_info(client, headers, user_info_url, access_token)
 				return success, user_info_before, user_info_after
 
-			user_info_after = get_user_info(client, headers, user_info_url)
+			user_info_after = get_user_info(client, headers, user_info_url, access_token)
 			if user_info_after and user_info_after.get('success'):
 				print(f'[INFO] {account_name}: Check-in completed automatically (triggered by user info request)')
 				return True, user_info_before, user_info_after
